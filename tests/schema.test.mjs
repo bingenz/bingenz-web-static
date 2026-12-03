@@ -26,3 +26,20 @@ test('database refuses client price tampering and duplicate product cart',()=>{
  assert.throws(()=>db.prepare(sql).run('["p"]',1),/invalid_total/);
  assert.throws(()=>db.prepare(sql).run('["p","p"]',18000),/duplicate_product/);db.close();
 });
+
+test('quantity migration preserves legacy started runs and fulfills legacy pending orders', () => {
+ const db=fixture();
+ try {
+  order(db);
+  db.exec(`UPDATE orders SET status='paid',paid_at='2026-01-01T00:01:00.000Z' WHERE id='o';
+   UPDATE entitlements SET status='active',started_at='2026-01-01T00:02:00.000Z',expires_at='2026-01-01T00:17:00.000Z';
+   INSERT INTO orders(id,gmail,gmail_key,cart_key,cart_json,checkout_hash,payment_code,total_vnd,created_at,expires_at)
+   VALUES ('pending','b@gmail.com','b','cart','["p"]','hash','BGZ3456789ABCDE',9000,'2026-01-01T00:00:00.000Z','2026-01-01T00:15:00.000Z');`);
+  const before=db.prepare("SELECT * FROM entitlements WHERE order_id='o'").get();
+  db.exec(readFileSync('migrations/0009_simulation_quantities.sql','utf8'));
+  assert.deepEqual({...db.prepare("SELECT * FROM entitlements WHERE order_id='o'").get()},{...before,unit:1});
+  assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(),[]);
+  db.exec("UPDATE orders SET status='paid',paid_at='2026-01-01T00:01:00.000Z' WHERE id='pending'");
+  assert.equal(db.prepare("SELECT unit FROM entitlements WHERE order_id='pending'").get().unit,1);
+ } finally { db.close(); }
+});

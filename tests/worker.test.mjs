@@ -40,7 +40,7 @@ before(async()=>{
  }));
  db=await mf.getD1Database('DB');
  // D1 exec is line-oriented; prepare accepts each complete trigger statement.
- for(const file of ['0001_commerce.sql','0002_import_state.sql','0003_payment_second_precision.sql','0004_fix_payment_trigger.sql','0005_restore_payment_window.sql','0006_standardize_product_price.sql','0007_gemini_orders.sql','0008_ai_products.sql']){
+ for(const file of ['0001_commerce.sql','0002_import_state.sql','0003_payment_second_precision.sql','0004_fix_payment_trigger.sql','0005_restore_payment_window.sql','0006_standardize_product_price.sql','0007_gemini_orders.sql','0008_ai_products.sql','0009_simulation_quantities.sql']){
   const statements=unstable_splitSqlQuery(await readFile('migrations/'+file,'utf8'));
   for(const q of statements)await db.prepare(q).run();
  }
@@ -65,6 +65,39 @@ async function sendPayment(order,overrides={},externalId=Date.now()){
  const raw=JSON.stringify(body),timestamp=String(Math.floor(Date.now()/1000));
  return mf.dispatchFetch(origin+'/api/webhook/sepay',{method:'POST',body:raw,headers:{'X-SePay-Timestamp':timestamp,'X-SePay-Signature':'sha256='+createHmac('sha256',secret).update(timestamp+'.'+raw).digest('hex')}});
 }
+test('simulation quantity quotes, ownership and repeat payment preserve three independent runs', async () => {
+ const items=[{id:'p',quantity:3}];
+ const quote=await post('/api/cart/quote',{items});
+ assert.equal(quote.status,200);
+ const {total_vnd}=await quote.json();
+ assert.equal((await post('/api/cart/quote',{items:[{id:'p',quantity:201}]})).status,400);
+ const created=await post('/api/orders',{gmail:'threeunits@gmail.com',items,turnstile_token:'valid-'+crypto.randomUUID()});
+ assert.equal(created.status,201,await created.clone().text());
+ const order=await created.json(),checkoutCookie=sessionCookies(created);
+ assert.equal(order.total_vnd,total_vnd);
+ const status=await (await mf.dispatchFetch(origin+'/api/orders/'+order.id,{headers:{Cookie:checkoutCookie}})).json();
+ assert.equal(status.items[0].quantity,3);
+ assert.equal(total_vnd,status.items[0].price_vnd*3);
+ const recent=async (cookie='')=>(await (await mf.dispatchFetch(origin+'/api/simulation/orders',{headers:{Cookie:cookie}})).json()).orders;
+ assert.deepEqual(await recent(),[]);
+ assert.equal((await recent(checkoutCookie))[0].status,'pending');
+ const externalId=3900009;
+ await db.prepare('UPDATE orders SET created_at=? WHERE id=?').bind(new Date(Date.now()-2000).toISOString(),order.id).run();
+ assert.equal((await sendPayment(order,{},externalId)).status,200);
+ assert.equal((await sendPayment(order,{},externalId)).status,200);
+ assert.equal((await recent(checkoutCookie))[0].status,'paid');
+ const claim=await post('/api/orders/'+order.id+'/claim',{},checkoutCookie);
+ assert.equal(claim.status,200);
+ const accessCookie=sessionCookies(claim);
+ const access=async ()=>(await (await mf.dispatchFetch(origin+'/api/access',{headers:{Cookie:accessCookie}})).json()).items;
+ const runs=await access();
+ assert.deepEqual(runs.map(run=>[run.unit,run.status]),[[1,'not_started'],[2,'not_started'],[3,'not_started']]);
+ assert.equal((await post('/api/entitlements/'+runs[1].id+'/start',{},accessCookie)).status,200);
+ assert.deepEqual((await access()).map(run=>run.status),['not_started','active','not_started']);
+ await db.prepare('UPDATE orders SET paid_at=? WHERE id=?').bind(new Date(Date.now()-25*3600000).toISOString(),order.id).run();
+ assert.deepEqual(await recent(checkoutCookie),[]);
+});
+
 test('real Worker preserves assets, hides protected routes and rejects unauthenticated admin',async()=>{
  assert.equal(await (await mf.dispatchFetch(origin+'/')).text(),'static asset');
  assert.equal((await mf.dispatchFetch(origin+'/runtime/secret')).status,404);
@@ -562,6 +595,12 @@ test('browser unpaid checkout shows QR/countdown then polls into paid access',as
   await page.context().addCookies([{name,value,domain:new URL(local).hostname,path:'/',secure:true,httpOnly:true,sameSite:'Strict'}]);
   await page.goto(local+'/checkout/'+o.body.id);
   await page.locator('#payment-state').waitFor();
+  await page.getByRole('button',{name:'Cần hỗ trợ?'}).click();
+  const support=page.getByRole('dialog',{name:'Liên hệ Zalo'});
+  await support.getByRole('button',{name:'Sao chép mã đơn'}).waitFor();
+  assert.match(await support.innerText(),new RegExp(o.body.payment_code));
+  assert.equal(new URL(page.url()).pathname,'/checkout/'+o.body.id);
+  await support.getByRole('button',{name:'Đóng'}).click();
   assert.equal(await page.locator('.payment-qr-card h1').innerText(),'Quét mã thanh toán');
   assert.ok((await page.locator('.payment-qr-card').boundingBox()).y < (await page.locator('.payment-preview').boundingBox()).y);
   assert.equal(await page.locator('.preview-start').isDisabled(),true);

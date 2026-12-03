@@ -249,7 +249,7 @@ async function showOrder(id) {
     for (const i of data.items) {
       const row = items.insertRow();
       for (const [value, label] of [
-        [i.title, "Sản phẩm"],
+        [i.quantity > 1 ? `${i.title} · ${i.unit ? `Lượt ${i.unit}/${i.quantity}` : `${i.quantity} lượt`}` : i.title, "Sản phẩm"],
         [money(i.price_vnd), "Giá lúc mua"],
         [i.version_id, "Phiên bản"],
         [

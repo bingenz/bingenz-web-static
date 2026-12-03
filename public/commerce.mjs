@@ -23,6 +23,7 @@ const iconPaths = {
 const icon = (name, className = '') => `<svg class="ui-icon${className ? ` ${className}` : ''}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${iconPaths[name] || ''}</svg>`;
 
 const errors = {
+  invalid_quantity: 'Giỏ hàng hỗ trợ tối đa 200 lượt sử dụng.',
   gmail_required: 'Vui lòng nhập địa chỉ @gmail.com hợp lệ.',
   turnstile_required: 'Vui lòng hoàn tất bước xác minh.',
   turnstile_failed: 'Phiên xác minh đã hết hạn. Vui lòng thử lại.',
@@ -112,12 +113,18 @@ async function copy(value, button) {
     button.innerHTML = icon('check');
     button.classList.add('is-copied');
     button.setAttribute('aria-label', 'Đã sao chép');
-    announce(button.id === 'copy-access' ? 'Đã sao chép liên kết truy cập.' : 'Đã sao chép thông tin chuyển khoản.');
+    const messages = {
+      'copy-access': 'Đã sao chép liên kết truy cập.',
+      'copy-zalo-number': 'Đã sao chép số Zalo.',
+      'copy-order-code': 'Đã sao chép mã đơn.'
+    };
+    announce(messages[button.id] || 'Đã sao chép thông tin chuyển khoản.');
     setTimeout(() => {
       if (!button.isConnected) return;
       button.innerHTML = original;
       button.classList.remove('is-copied');
       if (originalLabel) button.setAttribute('aria-label', originalLabel);
+      else button.removeAttribute('aria-label');
     }, 1600);
   } catch {
     const modal = createDialog('Sao chép nội dung', `<label class="sr-only" for="copy-fallback">Nội dung cần sao chép</label><input id="copy-fallback" readonly value="${esc(value)}">`);
@@ -145,11 +152,17 @@ let products = [];
 let sitekey = null;
 let catalogPromise;
 let toastHandle;
-let cart = new Set();
+let cart = new Map();
 let disposeCheckoutChallenge;
 try {
   const saved = JSON.parse(localStorage.getItem('bgz-cart') || '[]');
-  if (Array.isArray(saved)) cart = new Set(saved.filter(value => typeof value === 'string'));
+  if (Array.isArray(saved)) {
+    for (const entry of saved) {
+      const [id, quantity] = typeof entry === 'string' ? [entry, 1] : Array.isArray(entry) ? entry : [];
+      if (typeof id === 'string' && Number.isInteger(quantity) && quantity > 0 && quantity <= 200
+          && cartCount() - (cart.get(id) || 0) + quantity <= 200) cart.set(id, quantity);
+    }
+  }
 } catch {}
 
 function productCategory(product) {
@@ -160,8 +173,16 @@ function cartItems() {
   return products.filter(product => cart.has(product.id));
 }
 
+function cartCount() {
+  return [...cart.values()].reduce((total, quantity) => total + quantity, 0);
+}
+
+function cartPayload() {
+  return [...cart].map(([id, quantity]) => ({ id, quantity }));
+}
+
 function cartTotal() {
-  return cartItems().reduce((total, product) => total + product.price_vnd, 0);
+  return cartItems().reduce((total, product) => total + product.price_vnd * cart.get(product.id), 0);
 }
 
 function announce(message) {
@@ -182,7 +203,7 @@ function announce(message) {
 
 function saveCart() {
   try { localStorage.setItem('bgz-cart', JSON.stringify([...cart])); } catch {}
-  $$('[data-cart-count]').forEach(node => { node.textContent = String(cart.size); });
+  $$('[data-cart-count]').forEach(node => { node.textContent = String(cartCount()); });
   $$('[data-add]').forEach(button => {
     const selected = cart.has(button.dataset.add);
     const product = products.find(item => item.id === button.dataset.add);
@@ -200,7 +221,7 @@ async function loadCatalog() {
     catalogPromise = api('/api/catalog').then(data => {
       products = data.products;
       sitekey = data.turnstile_site_key;
-      cart = new Set([...cart].filter(id => products.some(product => product.id === id)));
+      cart = new Map([...cart].filter(([id]) => products.some(product => product.id === id)));
       saveCart();
       return data;
     });
@@ -230,7 +251,8 @@ function bindAddButtons(root = document) {
     button.onclick = () => {
       const product = products.find(item => item.id === button.dataset.add);
       if (!product || cart.has(product.id)) return;
-      cart.add(product.id);
+      if (cartCount() >= 200) return announce(errors.invalid_quantity);
+      cart.set(product.id, 1);
       saveCart();
       announce(`Đã thêm “${product.title}” vào giỏ hàng.`);
     };
@@ -257,7 +279,7 @@ function updateFloatingCart() {
     document.body.append(floating);
   }
   floating.innerHTML = `<button class="floating-cart-button" type="button" data-open-cart>
-    <span>${cart.size} mô phỏng<small>${money(cartTotal())}</small></span>
+    <span>${cartCount()} lượt<small>${money(cartTotal())}</small></span>
     <strong>Xem giỏ ${icon('arrowRight')}</strong>
   </button>`;
   document.body.classList.add('has-floating-cart');
@@ -266,6 +288,43 @@ function updateFloatingCart() {
 
 function openCart() {
   const modal = createDialog('Giỏ hàng', '<div class="cart-drawer-shell"><div class="cart-content"></div><div class="cart-summary"></div></div>', 'cart-drawer');
+  let quoteTimer;
+  let quoteRevision = 0;
+  const syncPrices = () => {
+    $$('[data-line-total]', modal).forEach(node => {
+      const product = products.find(item => item.id === node.dataset.lineTotal);
+      node.textContent = money(product.price_vnd * cart.get(product.id));
+    });
+    if ($('[data-total]', modal)) $('[data-total]', modal).textContent = money(cartTotal());
+    if ($('[data-unit-count]', modal)) $('[data-unit-count]', modal).textContent = `Tổng cộng · ${cartCount()} lượt`;
+    $$('[data-quantity]', modal).forEach(input => {
+      const quantity = cart.get(input.dataset.quantity);
+      input.max = 200 - cartCount() + quantity;
+      const controls = input.closest('.cart-quantity');
+      $('[data-step="-1"]', controls).disabled = quantity <= 1;
+      $('[data-step="1"]', controls).disabled = cartCount() >= 200;
+    });
+  };
+  const refreshQuote = () => {
+    const revision = ++quoteRevision;
+    clearTimeout(quoteTimer);
+    if (!cart.size) return;
+    const status = $('[data-quote-status]', modal);
+    status.textContent = '';
+    quoteTimer = setTimeout(async () => {
+      try {
+        const quote = await api('/api/cart/quote', { items: cartPayload() });
+        if (revision !== quoteRevision || !modal.open) return;
+        for (const line of quote.items) products.find(product => product.id === line.id).price_vnd = line.price_vnd;
+        syncPrices();
+        $('[data-total]', modal).textContent = money(quote.total_vnd);
+        updateFloatingCart();
+      } catch {
+        if (revision === quoteRevision && modal.open) status.textContent = 'Chưa xác nhận được giá. Tổng tiền sẽ được kiểm tra lại khi tạo QR.';
+      }
+    }, 220);
+  };
+  modal.addEventListener('close', () => { clearTimeout(quoteTimer); quoteRevision++; });
   const header = $('.dialog-header', modal);
   $('.cart-drawer-shell', modal).prepend(header);
   const paint = () => {
@@ -275,23 +334,49 @@ function openCart() {
     if (!items.length) {
       content.innerHTML = `<div class="cart-empty"><span class="cart-empty-icon" aria-hidden="true">${icon('empty')}</span><h3>Giỏ hàng đang trống</h3><p>Chọn sản phẩm bạn muốn khám phá rồi thêm vào giỏ.</p><a class="shop-button gold" href="/#store">Xem sản phẩm</a></div>`;
       summary.hidden = true;
+      refreshQuote();
       return;
     }
     summary.hidden = false;
     content.innerHTML = items.map(product => `<article class="cart-line">
       <img src="${esc(product.thumbnail)}" alt="" width="82" height="62">
-      <div class="cart-line-copy"><strong>${esc(product.title)}</strong><span>${money(product.price_vnd)}</span></div>
+      <div class="cart-line-copy"><strong>${esc(product.title)}</strong><span data-line-total="${esc(product.id)}"></span>
+        <div class="cart-quantity"><button type="button" data-step="-1" aria-label="Giảm số lượng ${esc(product.title)}">−</button>
+          <input type="number" inputmode="numeric" min="1" step="1" data-quantity="${esc(product.id)}" value="${cart.get(product.id)}" aria-label="Số lượt ${esc(product.title)}">
+          <button type="button" data-step="1" aria-label="Tăng số lượng ${esc(product.title)}">+</button></div>
+      </div>
       <button class="cart-remove icon-action" type="button" data-remove="${esc(product.id)}" aria-label="Xóa ${esc(product.title)} khỏi giỏ">${icon('trash')}</button>
     </article>`).join('');
-    summary.innerHTML = `<div class="cart-total"><span>Tổng cộng · ${items.length} mô phỏng</span><span>${money(cartTotal())}</span></div>
+    summary.innerHTML = `<div class="cart-total"><span data-unit-count></span><span data-total aria-live="polite"></span></div><p data-quote-status role="status"></p>
       <p>Thanh toán QR · Không cần tài khoản. Hạn bắt đầu và thời lượng được ghi trên từng thẻ sản phẩm.</p>
       <div class="cart-summary-actions"><button class="text-button" id="clear-cart" type="button">Xóa giỏ</button><a class="shop-button cart-checkout-action" href="/checkout"><span>Tiếp tục thanh toán</span>${icon('arrowRight')}</a></div>`;
+    const changeQuantity = (input, quantity) => {
+      const id = input.dataset.quantity;
+      if (!Number.isInteger(quantity) || quantity < 1 || quantity > Number(input.max)) return;
+      if (quantity === cart.get(id)) return;
+      cart.set(id, quantity);
+      saveCart();
+      syncPrices();
+      refreshQuote();
+    };
+    for (const input of $$('[data-quantity]', modal)) {
+      input.oninput = () => changeQuantity(input, input.valueAsNumber);
+      input.onchange = () => { input.value = cart.get(input.dataset.quantity); };
+      for (const button of $$('[data-step]', input.closest('.cart-quantity'))) {
+        button.onclick = () => {
+          changeQuantity(input, cart.get(input.dataset.quantity) + Number(button.dataset.step));
+          input.value = cart.get(input.dataset.quantity);
+        };
+      }
+    }
+    syncPrices();
+    refreshQuote();
     $$('[data-remove]', modal).forEach(button => {
       button.onclick = () => {
         cart.delete(button.dataset.remove);
         saveCart();
         paint();
-    announce('Đã xóa sản phẩm khỏi giỏ hàng.');
+        announce('Đã xóa sản phẩm khỏi giỏ hàng.');
       };
     });
     $('#clear-cart', modal).onclick = () => {
@@ -317,29 +402,25 @@ async function renderHomeCatalog() {
     container.innerHTML = '<p class="shop-status">Sản phẩm tạm thời chưa khả dụng. Vui lòng quay lại sau.</p>';
     return;
   }
-  const categories = [...new Set(products.map(product => product.category?.trim()).filter(Boolean))].sort((a, b) => a.localeCompare(b, 'vi'));
+  const categories = [...new Set(products.map(productCategory))].sort((a, b) => a.localeCompare(b, 'vi'));
   container.innerHTML = `<div class="shop-heading home-store-heading"><div><span class="section-label">BINGENZ / SIMULATION LAB</span><h2 class="section-title" id="catalog-title">Hiểu công nghệ.<br>Qua từng trải nghiệm.</h2><p>Khám phá thuật toán và hệ thống bằng mô phỏng tương tác. Chọn chủ đề bạn thích, bắt đầu khi sẵn sàng.</p></div><div class="catalog-signature"><strong>${products.length}</strong><span>mô phỏng<br>để khám phá</span></div></div>
     <div class="store-benefits"><span>${icon('check')} Chạy trên trình duyệt</span><span>${icon('check')} Thanh toán QR tự động</span><span>${icon('check')} Bắt đầu từng sản phẩm riêng</span></div>
     <section class="shop-catalog home-catalog" aria-labelledby="catalog-title">
       <div class="shop-controls">
         <label class="shop-search-wrap"><span aria-hidden="true">${icon('search')}</span><span class="sr-only">Tìm mô phỏng</span><input id="shop-search" type="search" placeholder="Tìm sản phẩm…" autocomplete="off"></label>
-        <label><span class="sr-only">Sắp xếp sản phẩm</span><select class="shop-sort" id="shop-sort"><option value="featured">Nổi bật</option><option value="name">Tên A–Z</option><option value="price-asc">Giá tăng dần</option><option value="price-desc">Giá giảm dần</option></select></label>
-        <div class="category-filters" id="category-filters" aria-label="Lọc theo danh mục">
-          <button class="filter-chip is-active" type="button" data-category="" aria-pressed="true">Tất cả</button>
-          ${categories.map(category => `<button class="filter-chip" type="button" data-category="${esc(category)}" aria-pressed="false">${esc(category)}</button>`).join('')}
-        </div>
+        <button id="shop-filter" type="button" class="shop-button" aria-haspopup="dialog">Bộ lọc</button>
       </div>
       <div class="catalog-meta"><span class="catalog-result-count" id="catalog-count"></span></div>
       <div class="product-grid" id="product-grid"></div>
-      <p class="store-help">Chưa biết chọn mô phỏng nào? <a href="/#contact">Liên hệ BinGenZ để được tư vấn</a></p>
+      <p class="store-help">Chưa biết chọn mô phỏng nào? <button class="text-button" type="button" data-support>Liên hệ BinGenZ để được tư vấn</button></p>
     </section>`;
   let category = '';
+  let sort = 'featured';
   const paint = () => {
     const query = $('#shop-search').value.trim().toLocaleLowerCase('vi');
-    const sort = $('#shop-sort').value;
     let list = products.filter(product => {
       const text = `${product.title} ${product.description || ''} ${product.category || ''}`.toLocaleLowerCase('vi');
-      return (!query || text.includes(query)) && (!category || product.category === category);
+      return (!query || text.includes(query)) && (!category || productCategory(product) === category);
     });
     if (sort === 'name') list = [...list].sort((a, b) => a.title.localeCompare(b.title, 'vi'));
     if (sort === 'price-asc') list = [...list].sort((a, b) => a.price_vnd - b.price_vnd || a.title.localeCompare(b.title, 'vi'));
@@ -350,14 +431,25 @@ async function renderHomeCatalog() {
     bindAddButtons($('#product-grid'));
   };
   $('#shop-search').oninput = paint;
-  $('#shop-sort').onchange = paint;
-  $$('[data-category]', store).forEach(button => {
-    button.onclick = () => {
-      category = button.dataset.category;
-      $$('[data-category]', store).forEach(item => { item.classList.toggle('is-active', item === button); item.setAttribute('aria-pressed', String(item === button)); });
+  $('#shop-filter').onclick = () => {
+    const modal = createDialog('Bộ lọc sản phẩm', `<form class="shop-filter-form">
+      <label>Phân loại<select name="category"><option value="">Tất cả</option>${categories.map(value => `<option value="${esc(value)}">${esc(value)}</option>`).join('')}</select></label>
+      <label>Sắp xếp<select name="sort"><option value="featured">Nổi bật</option><option value="name">Tên A–Z</option><option value="price-asc">Giá tăng dần</option><option value="price-desc">Giá giảm dần</option></select></label>
+      <div class="shop-actions"><button type="reset">Đặt lại</button><button type="submit" class="gold">Áp dụng</button></div></form>`);
+    const form = $('form', modal);
+    const categorySelect = $('[name="category"]', form);
+    const sortSelect = $('[name="sort"]', form);
+    categorySelect.value = category;
+    sortSelect.value = sort;
+    form.onsubmit = event => {
+      event.preventDefault();
+      category = categorySelect.value;
+      sort = sortSelect.value;
+      $('#shop-filter').textContent = category || sort !== 'featured' ? 'Bộ lọc •' : 'Bộ lọc';
       paint();
+      modal.close();
     };
-  });
+  };
   paint();
   bindCartOpeners();
 }
@@ -422,7 +514,7 @@ async function renderCheckout() {
         </form>
         <p class="checkout-note">QR có hiệu lực 15 phút · Mở khóa tự động sau thanh toán.</p>
       </section>
-      <aside class="commerce-panel checkout-review" aria-label="Kiểm tra giỏ hàng"><span class="shop-kicker">Bạn đã chọn</span><h2>${items.length} mô phỏng</h2><div class="checkout-review-items">${items.map(item => `<div class="checkout-review-line"><img src="${esc(item.thumbnail)}" alt="" width="64" height="48"><div><strong>${esc(item.title)}</strong><small>${Math.round(item.duration_seconds / 60)} phút · bắt đầu trong ${item.activation_days || 7} ngày</small></div><span>${money(item.price_vnd)}</span></div>`).join('')}</div><div class="cart-total"><span>Tổng thanh toán</span><strong>${money(cartTotal())}</strong></div><button type="button" id="checkout-edit-cart" class="text-button">Chỉnh sửa giỏ hàng</button></aside>
+      <aside class="commerce-panel checkout-review" aria-label="Kiểm tra giỏ hàng"><span class="shop-kicker">Bạn đã chọn</span><h2>${cartCount()} lượt mô phỏng</h2><div class="checkout-review-items">${items.map(item => `<div class="checkout-review-line"><img src="${esc(item.thumbnail)}" alt="" width="64" height="48"><div><strong>${esc(item.title)} &times; ${cart.get(item.id)}</strong><small>${Math.round(item.duration_seconds / 60)} phút · bắt đầu trong ${item.activation_days || 7} ngày</small></div><span>${money(item.price_vnd * cart.get(item.id))}</span></div>`).join('')}</div><div class="cart-total"><span>Tổng thanh toán</span><strong>${money(cartTotal())}</strong></div><button type="button" id="checkout-edit-cart" class="text-button">Chỉnh sửa giỏ hàng</button></aside>
   </section>`;
   $('#checkout-edit-cart').onclick = () => {
     openCart();
@@ -440,8 +532,9 @@ async function renderCheckout() {
     submit.setAttribute('aria-busy', 'true');
     submit.innerHTML = '<span class="button-spinner" aria-hidden="true"></span><span>Đang tạo mã thanh toán…</span>';
     try {
-      const order = await api('/api/orders', { gmail: $('#buyer-gmail').value, product_ids: [...cart], turnstile_token: token });
+      const order = await api('/api/orders', { gmail: $('#buyer-gmail').value, items: cartPayload(), turnstile_token: token });
       if (!order.claimable) throw new Error('Đơn này đang chờ ở trình duyệt đã tạo đơn. Hãy quay lại trình duyệt đó hoặc đợi đơn hết hạn.');
+      try { localStorage.setItem('bgz-order-cart', JSON.stringify({ id: order.id, items: cartPayload() })); } catch {}
       location.href = `/checkout/${order.id}`;
     } catch (error) {
       showError($('.commerce-panel', page), error);
@@ -455,7 +548,7 @@ async function renderCheckout() {
 
 function recovery() {
   document.title = 'Khôi phục quyền truy cập • BinGenZ';
-  $('#commerce-content').innerHTML = `<section class="recovery-state"><div class="state-icon" aria-hidden="true">${icon('warning')}</div><h1>Không thể mở liên kết truy cập</h1><p>Liên kết có thể đã hết hiệu lực, bị thay thế hoặc đang được mở trên thiết bị khác. BinGenZ không tạo tài khoản hay tự động gửi lại liên kết.</p><p>Nếu đã thanh toán, hãy cung cấp mã BGZ hoặc thông tin giao dịch cho bộ phận hỗ trợ; không gửi mật khẩu hay mã xác thực.</p><div class="shop-actions"><a class="shop-button gold" href="/#contact">Liên hệ hỗ trợ</a><a class="shop-button" href="/#store">Xem sản phẩm</a></div></section>`;
+  $('#commerce-content').innerHTML = `<section class="recovery-state"><div class="state-icon" aria-hidden="true">${icon('warning')}</div><h1>Không thể mở liên kết truy cập</h1><p>Liên kết có thể đã hết hiệu lực, bị thay thế hoặc đang được mở trên thiết bị khác. BinGenZ không tạo tài khoản hay tự động gửi lại liên kết.</p><p>Nếu đã thanh toán, hãy cung cấp mã BGZ hoặc thông tin giao dịch cho bộ phận hỗ trợ; không gửi mật khẩu hay mã xác thực.</p><div class="shop-actions"><button class="gold" type="button" data-support>Liên hệ hỗ trợ</button><a class="shop-button" href="/#store">Xem sản phẩm</a></div></section>`;
 }
 
 let accessClocks = [];
@@ -485,9 +578,9 @@ async function paidAccess(link) {
   content.classList.add('access-content');
   content.innerHTML = `${purchaseSteps(3)}
     <header class="access-hero"><span class="access-confirmed">${icon('check')} Đã thanh toán</span><h1>Trải nghiệm của bạn</h1><p class="intro">Bắt đầu khi bạn sẵn sàng. Thời gian chỉ tính từ lúc bắt đầu.</p></header>
-    ${savedLink ? `<section class="license-link" aria-labelledby="access-link-heading"><div class="access-link-heading"><div><h2 id="access-link-heading">Liên kết truy cập của bạn</h2><p>Lưu liên kết này để quay lại sử dụng.</p></div>${icon('check')}</div><div class="access-link-actions"><label class="sr-only" for="access-link-value">Liên kết truy cập</label><input id="access-link-value" type="text" readonly value="${esc(savedLink)}" spellcheck="false"><button id="copy-access" class="gold" type="button">${icon('copy')}<span>Sao chép liên kết</span></button></div><p class="access-device-note">Dùng trên trình duyệt và thiết bị đã mua hàng.</p></section>` : `<div class="access-return-note"><span>Dùng liên kết đã lưu để quay lại. Cần lấy lại liên kết? <a href="/#contact">Liên hệ hỗ trợ</a>.</span></div>`}
-    <section aria-labelledby="access-products-heading"><div class="access-products-heading"><h2 id="access-products-heading">Mô phỏng của bạn</h2><span>${data.items.length} sản phẩm</span></div><div class="access-grid"></div></section>
-    <footer class="access-support"><span>Đơn <strong>${esc(data.order_code)}</strong></span><a href="/#contact">Liên hệ hỗ trợ</a></footer>`;
+    ${savedLink ? `<section class="license-link" aria-labelledby="access-link-heading"><div class="access-link-heading"><div><h2 id="access-link-heading">Liên kết truy cập của bạn</h2><p>Lưu liên kết này để quay lại sử dụng.</p></div>${icon('check')}</div><div class="access-link-actions"><label class="sr-only" for="access-link-value">Liên kết truy cập</label><input id="access-link-value" type="text" readonly value="${esc(savedLink)}" spellcheck="false"><button id="copy-access" class="gold" type="button">${icon('copy')}<span>Sao chép liên kết</span></button></div><p class="access-device-note">Dùng trên trình duyệt và thiết bị đã mua hàng.</p></section>` : `<div class="access-return-note"><span>Dùng liên kết đã lưu để quay lại. Cần lấy lại liên kết? <button class="text-button" type="button" data-support="${esc(data.order_code)}">Liên hệ hỗ trợ</button>.</span></div>`}
+    <section aria-labelledby="access-products-heading"><div class="access-products-heading"><h2 id="access-products-heading">Mô phỏng của bạn</h2><span>${data.items.length} lượt</span></div><div class="access-grid"></div></section>
+    <footer class="access-support"><span>Đơn <strong>${esc(data.order_code)}</strong></span><button class="text-button" type="button" data-support="${esc(data.order_code)}">Liên hệ hỗ trợ</button></footer>`;
   if (savedLink) {
     $('#copy-access').onclick = event => copy(savedLink, event.currentTarget);
     $('#access-link-value').onclick = event => event.currentTarget.select();
@@ -498,7 +591,7 @@ async function paidAccess(link) {
     const available = item.status === 'not_started' || item.status === 'active';
     return `<article class="product-card access-product ${available ? '' : 'access-product-ended'}">
       <div class="access-preview-screen">${item.thumbnail ? `<img src="${esc(item.thumbnail)}" alt="Ảnh xem trước ${esc(item.title)}" width="800" height="600" decoding="async">` : `<div class="preview-placeholder">${icon('empty')}<span>${esc(item.title)}</span></div>`}<span class="preview-image-label">Ảnh xem trước</span><span class="access-state access-state-${esc(item.status)}">${available ? icon('check') : icon('lock')}${labels[item.status] || 'Không khả dụng'}</span></div>
-      <div class="product-body"><h3>${esc(item.title)}</h3>${item.description ? `<p class="access-description">${esc(item.description)}</p>` : ''}
+      <div class="product-body"><h3>${esc(item.title)}${item.quantity > 1 ? ` · Lượt ${item.unit}/${item.quantity}` : ''}</h3>${item.description ? `<p class="access-description">${esc(item.description)}</p>` : ''}
       ${item.status === 'not_started' ? `<p class="access-duration"><strong>${minutes} phút</strong> trải nghiệm</p><p class="access-deadline">Bắt đầu trước ${dateTime(item.activation_deadline)}</p><button class="gold access-start" data-start="${esc(item.id)}" type="button"><span>Bắt đầu trải nghiệm</span>${icon('arrowRight')}</button><p class="access-timing-note">Chưa tính giờ · Chỉ bắt đầu khi bạn xác nhận</p>` : item.status === 'active' ? `<div class="access-active-clock"><span>Thời gian còn lại</span><strong class="commerce-clock" id="clock-${esc(item.id)}" aria-live="off"></strong></div><a class="shop-button gold" href="/play/${esc(item.id)}">Tiếp tục trải nghiệm ${icon('arrowRight')}</a><p class="access-timing-note">Đồng hồ tiếp tục chạy khi bạn đóng trang.</p>` : `<p class="access-ended-note">${item.status === 'activation_expired' ? 'Đã qua thời hạn bắt đầu sản phẩm này.' : item.status === 'revoked' ? 'Liên hệ hỗ trợ nếu bạn cần kiểm tra quyền truy cập.' : 'Thời lượng của mô phỏng này đã kết thúc.'}</p><a class="shop-button" href="/#store">Xem sản phẩm</a>`}</div>
     </article>`;
   }).join('');
@@ -527,7 +620,7 @@ function paymentPreview(order) {
   const items = order.items || [];
   if (!items.length) return '';
   return `<aside class="commerce-panel payment-preview" aria-labelledby="preview-heading">
-    <header class="preview-heading"><span class="payment-eyebrow">Sau khi thanh toán</span><span class="preview-count">${items.length} mô phỏng</span></header>
+    <header class="preview-heading"><span class="payment-eyebrow">Sau khi thanh toán</span><span class="preview-count">${items.reduce((sum, item) => sum + (item.quantity || 1), 0)} lượt</span></header>
     <h2 id="preview-heading">Trải nghiệm đang chờ bạn</h2>
     ${items.length > 1 ? `<div class="preview-picker" role="group" aria-label="Chọn sản phẩm xem trước">${items.map((item, index) => `<button class="preview-choice" type="button" data-preview="${index}" aria-pressed="${index === 0}">${esc(item.title)}</button>`).join('')}</div>` : ''}
     ${items.map((item, index) => `<article class="preview-product" data-preview-panel="${index}" ${index ? 'hidden' : ''}>
@@ -536,7 +629,7 @@ function paymentPreview(order) {
         <span class="preview-image-label">Ảnh xem trước</span>
         <span class="preview-lock">${icon('lock')} Chưa mở khóa</span>
       </div>
-      <div class="preview-product-heading"><h3>${esc(item.title)}</h3><span>${money(item.price_vnd)}</span></div>
+      <div class="preview-product-heading"><h3>${esc(item.title)}${item.quantity > 1 ? ` &times; ${item.quantity}` : ''}</h3><span>${money(item.price_vnd * (item.quantity || 1))}</span></div>
       ${item.description ? `<p class="preview-description">${esc(item.description)}</p>` : ''}
       <p class="preview-runtime">${Math.round(item.duration_seconds / 60)} phút sử dụng · kích hoạt trong ${item.activation_days || 7} ngày</p>
     </article>`).join('')}
@@ -552,15 +645,21 @@ async function payment(id) {
   if (order.status === 'paid') {
     content.innerHTML = `<section class="success-state"><div class="state-icon" aria-hidden="true">${icon('check')}</div><h1>Thanh toán thành công</h1><p>Ngân hàng đã xác nhận giao dịch. BinGenZ đang chuẩn bị quyền truy cập cho bạn…</p></section>`;
     const claimed = await api(`/api/orders/${id}/claim`, {});
-    cart.clear();
-    saveCart();
+    try {
+      const created = JSON.parse(localStorage.getItem('bgz-order-cart') || 'null');
+      if (created?.id === id && JSON.stringify(created.items) === JSON.stringify(cartPayload())) {
+        cart.clear();
+        saveCart();
+        localStorage.removeItem('bgz-order-cart');
+      }
+    } catch {}
     await new Promise(resolve => setTimeout(resolve, 550));
     history.replaceState(null, '', '/access');
     await paidAccess(claimed.access_url);
     return;
   }
   if (order.status !== 'pending') {
-    content.innerHTML = `<section class="expired-state"><div class="state-icon" aria-hidden="true">${icon('warning')}</div><h1>Mã thanh toán đã hết hạn</h1><p>Không chuyển khoản theo mã cũ. Nếu bạn đã chuyển tiền, hãy liên hệ BinGenZ để được kiểm tra thủ công.</p><div class="shop-actions"><a class="shop-button gold" href="/checkout">Tạo mã thanh toán mới</a><a class="shop-button" href="/#contact">Liên hệ hỗ trợ</a></div></section>`;
+    content.innerHTML = `<section class="expired-state"><div class="state-icon" aria-hidden="true">${icon('warning')}</div><h1>Mã thanh toán đã hết hạn</h1><p>Không chuyển khoản theo mã cũ. Nếu bạn đã chuyển tiền, hãy liên hệ BinGenZ để được kiểm tra thủ công.</p><div class="shop-actions"><a class="shop-button gold" href="/checkout">Tạo mã thanh toán mới</a><button type="button" data-support="${esc(order.payment_code)}">Liên hệ hỗ trợ</button></div></section>`;
     return;
   }
   document.title = 'Quét QR thanh toán • BinGenZ';
@@ -570,7 +669,7 @@ async function payment(id) {
     <div class="payment-layout">
       <section class="commerce-panel payment-qr-card" aria-labelledby="payment-heading">
         <div class="payment-card-heading"><div><span class="payment-eyebrow">Thanh toán an toàn · SePay</span><h1 id="payment-heading">Quét mã thanh toán</h1></div><div class="payment-timer"><span>Còn lại</span><strong class="commerce-clock" id="pay-clock" aria-live="off"></strong></div></div>
-        <div class="payment-total"><strong>${money(order.total_vnd)}</strong><span>${order.items?.length || 0} mô phỏng</span></div>
+        <div class="payment-total"><strong>${money(order.total_vnd)}</strong><span>${(order.items || []).reduce((sum, item) => sum + (item.quantity || 1), 0)} lượt</span></div>
         <div class="payment-qr-wrap"><img class="payment-qr" src="/api/orders/${id}/qr" alt="QR chuyển khoản đúng số tiền và mã đơn"></div>
         <p class="payment-qr-help">Quét bằng app ngân hàng hoặc lưu QR để thanh toán.</p>
         <a class="shop-button qr-download-action" href="/api/orders/${id}/qr" download="bingenz-${esc(order.payment_code)}-qr">${icon('download')}<span>Lưu mã QR</span></a>
@@ -586,7 +685,7 @@ async function payment(id) {
             <div class="payment-detail-row payment-detail-emphasis"><span class="payment-field-label">Nội dung</span><strong class="payment-field-value payment-code">${esc(order.payment_code)}</strong><button class="copy-button icon-action" id="copy-code" type="button" aria-label="Sao chép nội dung chuyển khoản">${icon('copy')}</button></div>
           </div>
         </details>
-        <footer class="payment-support"><span>Đơn <strong>${esc(order.payment_code)}</strong></span><a href="/#contact">Cần hỗ trợ?</a></footer>
+        <footer class="payment-support"><span>Đơn <strong>${esc(order.payment_code)}</strong></span><button class="text-button" type="button" data-support="${esc(order.payment_code)}">Cần hỗ trợ?</button></footer>
       </section>
       ${paymentPreview(order)}
     </div>`;
@@ -618,12 +717,13 @@ async function payment(id) {
       if (next.status !== 'pending') {
         stopped = true;
         stopClock();
-        await payment(id);
+        await payment(id).catch(error => showError(content, error));
         return;
       }
       $('#payment-state').textContent = 'Đang chờ ngân hàng xác nhận…';
     } catch {
-      $('#payment-state').textContent = 'Đang kết nối lại… Không chuyển khoản thêm.';
+      const state = $('#payment-state');
+      if (state) state.textContent = 'Đang kết nối lại… Không chuyển khoản thêm.';
     }
     if (!stopped) setTimeout(poll, 2500);
   };
@@ -663,10 +763,75 @@ async function play(id) {
   setTimeout(heartbeat, 10000);
 }
 
+function openSupport(code) {
+  const phone = '0898908101';
+  const modal = createDialog('Liên hệ Zalo', `<p>Zalo hỗ trợ <strong>${phone}</strong></p>
+    ${code ? `<p>Mã đơn <strong>${esc(code)}</strong></p>` : ''}
+    <div class="shop-actions"><a class="shop-button gold" href="https://zalo.me/${phone}" target="_blank" rel="noopener noreferrer">Mở Zalo</a>
+    <button id="copy-zalo-number" type="button">Sao chép số Zalo</button>
+    ${code ? '<button id="copy-order-code" type="button">Sao chép mã đơn</button>' : ''}</div>`);
+  $('#copy-zalo-number', modal).onclick = event => copy(phone, event.currentTarget);
+  if (code) $('#copy-order-code', modal).onclick = event => copy(code, event.currentTarget);
+}
+
+function initRecentOrders() {
+  const entry = document.createElement('div');
+  entry.className = 'recent-orders commerce';
+  entry.hidden = true;
+  entry.innerHTML = '<button type="button" class="shop-button gold"></button>';
+  document.body.append(entry);
+  const button = $('button', entry);
+  let orders = [];
+  let requestId = 0;
+  const label = order => order.status === 'paid' ? 'Đã thanh toán · Mở mô phỏng' : 'Tiếp tục thanh toán';
+  const refresh = async () => {
+    const currentRequest = ++requestId;
+    try {
+      const data = await api('/api/simulation/orders');
+      if (currentRequest !== requestId) return;
+      orders = data.orders;
+      entry.hidden = !orders.length;
+      button.textContent = orders.length > 1 ? `Đơn mô phỏng (${orders.length})` : orders.length ? label(orders[0]) : '';
+      if (orders.length > 1) button.setAttribute('aria-haspopup', 'dialog');
+      else button.removeAttribute('aria-haspopup');
+    } catch {
+      if (currentRequest === requestId) entry.hidden = true;
+    }
+  };
+  button.onclick = async () => {
+    button.disabled = true;
+    try {
+      await refresh();
+      if (!orders.length || entry.hidden) return;
+      if (orders.length === 1) {
+        location.href = `/checkout/${encodeURIComponent(orders[0].id)}`;
+        return;
+      }
+      createDialog('Đơn mô phỏng', `<ul class="recent-order-list">${orders.map(order => `<li>
+        <div><strong>${esc(order.payment_code)}</strong><br>${money(order.total_vnd)}</div>
+        <a class="shop-button" href="/checkout/${encodeURIComponent(order.id)}">${label(order)}</a>
+      </li>`).join('')}</ul>`);
+    } finally {
+      button.disabled = false;
+    }
+  };
+  window.addEventListener('pageshow', refresh);
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(); });
+  setInterval(() => { if (!document.hidden) refresh(); }, 15000);
+  refresh();
+}
+
 async function start() {
   initTheme();
   bindCartOpeners();
-  if ($('#store')) await renderHomeCatalog();
+  document.addEventListener('click', event => {
+    const button = event.target.closest('[data-support]');
+    if (button) openSupport(button.dataset.support);
+  });
+  if ($('#store')) {
+    initRecentOrders();
+    await renderHomeCatalog();
+  }
   const shopPage = $('#shop-page');
   if (shopPage && location.pathname === '/checkout') await renderCheckout();
   const content = $('#commerce-content');

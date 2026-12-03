@@ -92,7 +92,7 @@ export async function adminRoute(request,env,actor,path){
   const q=(url.searchParams.get('q')||'').trim();requireValue(q.length<=254);
   const term='%'+q.replace(/[\\%_]/g,'\\$&')+'%';
   const rows=await env.DB.prepare(`SELECT o.id,o.gmail,o.total_vnd,o.status,o.payment_code,o.created_at,o.expires_at,o.paid_at,p.external_id,
-   (SELECT group_concat(title, ', ') FROM order_items WHERE order_id=o.id) products
+   (SELECT group_concat(title || CASE WHEN quantity>1 THEN ' ×' || quantity ELSE '' END, ', ') FROM order_items WHERE order_id=o.id) products
    FROM orders o LEFT JOIN payments p ON p.id=o.paid_payment_id
    WHERE ?='' OR o.id=? OR o.gmail LIKE ? ESCAPE '\\' OR o.payment_code=? OR p.external_id=?
    OR o.created_at LIKE ? ESCAPE '\\'
@@ -225,7 +225,7 @@ export async function adminRoute(request,env,actor,path){
   const o=await env.DB.prepare(`SELECT kind,product_family,gemini_title,gemini_months,id,gmail,payment_code,total_vnd,status,created_at,expires_at,paid_at,paid_payment_id,access_issued_at,generation,CASE WHEN device_hash IS NULL THEN 0 ELSE 1 END device_bound FROM orders WHERE id=?`).bind(order[1]).first();
   if(!o)throw new HttpError(404,'not_found');
   const [items,payments,notes,refunds]=await env.DB.batch([
-   stmt(env.DB,`SELECT i.id,i.product_id,i.version_id,i.title,i.price_vnd,i.duration_seconds,i.activation_days,e.id entitlement_id,e.status entitlement_status,e.activation_deadline,e.started_at,e.expires_at FROM order_items i LEFT JOIN entitlements e ON e.order_item_id=i.id WHERE i.order_id=? ORDER BY i.title`,o.id),
+   stmt(env.DB,`SELECT i.id,i.product_id,i.version_id,i.title,i.price_vnd,i.duration_seconds,i.activation_days,i.quantity,e.unit,e.id entitlement_id,e.status entitlement_status,e.activation_deadline,e.started_at,e.expires_at FROM order_items i LEFT JOIN entitlements e ON e.order_item_id=i.id WHERE i.order_id=? ORDER BY i.title,i.id,e.unit`,o.id),
    stmt(env.DB,`SELECT id,external_id,reference,payment_code,amount_vnd,transaction_at,received_at,direction,bank_valid,status,note,reconciled_at,reconciled_by FROM payments WHERE order_id=? OR payment_code=? ORDER BY received_at DESC LIMIT 100`,o.id,o.payment_code),
    stmt(env.DB,`SELECT id,actor,note,created_at FROM support_notes WHERE order_id=? ORDER BY created_at DESC LIMIT 50`,o.id),
    stmt(env.DB,`SELECT id,status,amount_vnd,recorded_at,completed_at,actor,note FROM refunds WHERE order_id=? ORDER BY recorded_at DESC LIMIT 50`,o.id)

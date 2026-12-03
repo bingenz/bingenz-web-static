@@ -1,5 +1,5 @@
 import { HttpError,json,adminIdentity,originGuard } from './security.mjs';
-import { catalog,createOrder,orderStatus,qr,pendingGeminiOrder } from './orders.mjs';
+import { catalog,createOrder,orderStatus,qr,pendingGeminiOrder,quoteCart,recentSimulationOrders } from './orders.mjs';
 import { webhook } from './payments.mjs';
 import { claim,exchange,accessList,start,playPermit,runtime,customer } from './access.mjs';
 import { adminRoute } from './admin.mjs';
@@ -39,6 +39,8 @@ async function route(request,env) {
   if(!object)throw new HttpError(404,'not_found');
   return new Response(object.body,{headers:{'Content-Type':'image/webp','Cache-Control':'public, max-age=31536000, immutable','X-Content-Type-Options':'nosniff'}});
  }
+ if(path==='/api/cart/quote'&&method==='POST')return quoteCart(request,env);
+ if(path==='/api/simulation/orders'&&method==='GET')return recentSimulationOrders(request,env);
  if(path==='/api/orders'&&method==='POST')return createOrder(request,env);
  const claimRoute=path.match(/^\/api\/orders\/([a-f0-9-]{36})\/claim$/);
  if(claimRoute&&method==='POST')return claim(request,env,claimRoute[1]);
